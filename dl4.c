@@ -1,4 +1,4 @@
-// build with: gcc dl4.c -o dl -l ncurses
+// build with: gcc dl6.c -o dl -l ncurses
 
 #include <ncurses.h>
 #include <stdio.h>
@@ -45,6 +45,13 @@
 #define BACKLOG_DELAY_MULTIPLIER 5 // Multiplier for backlog delay
 #define DDCUTIL_DELAY_MULTIPLIER 3 // Multiplier for ddcutil delay
 #define TEMP_POSITION_FILE "/tmp/channels_position.txt"
+#define MAX_DL_LOG_LINES 300 // Maximum number of lines for the download log
+#define MAX_DL_LOG_LINE_LENGTH 200 // Maximum length of a download log line
+#define MAX_PLAY_LOG_LINES 100 // Maximum number of lines for the play log
+#define MAX_PLAY_LOG_LINE_LENGTH 200 // Maximum length of a play log line
+#define KEY_CTRL_UP_ARROW 575
+#define KEY_CTRL_DOWN_ARROW 534
+#define PIPE_BUFFER_SIZE 4096 // Buffer for reading raw pipe data
 
 
 // Window indices
@@ -56,12 +63,36 @@ typedef enum {
     NUM_WINDOWS // Dummy to count windows
 } window_index;
 
+// Enum for log line types for coloring
+typedef enum {
+    LOG_NORMAL,
+    LOG_STDERR,
+    LOG_ERROR
+} LogLineType;
+
+// Struct to hold a log line and its type
+typedef struct {
+    char text[MAX_DL_LOG_LINE_LENGTH]; // Use the larger of the two max lengths
+    LogLineType type;
+} LogLine;
+
 struct shared_data {
     char input_buffer[INPUT_BUFFER_SIZE];
     int input_buffer_index;
     bool hold_input_child;
     bool hold_listing_child;
     char video_list[MAX_LISTING_ENTRIES][MAX_FILENAME_LENGTH];
+    LogLine download_log[MAX_DL_LOG_LINES];
+    int download_log_count;
+    int download_log_scroll_pos;
+    bool user_wants_autoscroll;
+    LogLine play_log[MAX_PLAY_LOG_LINES];
+    int play_log_count;
+    int play_log_scroll_pos;
+    bool user_wants_play_autoscroll;
+    char manual_download_url[INPUT_BUFFER_SIZE];
+    int listing_scroll_pos;
+    bool user_wants_listing_stick_to_top;
 };
 
 
@@ -76,7 +107,7 @@ int semid = -1;
 struct shared_data *data = NULL;
 int inotify_fd = -1;
 int watch_desc = -1;
-pid_t child_pids[3];
+pid_t child_pids[3]; // Restored to 3 children
 
 // Logging function
 void log_message(const char *fmt, ...) {
@@ -154,11 +185,13 @@ void init_ncurses_screen(WINDOW *frame[], WINDOW *win[]) {
     noecho();
     keypad(stdscr, TRUE);
     start_color();
-    init_pair(1, COLOR_WHITE, 232); // True black background
-    init_pair(2, COLOR_RED, 232);   // For listing background
+    init_pair(1, COLOR_WHITE, 232); // Default: White on black
+    init_pair(2, COLOR_RED, 232);   // Listing temp file: Red on black
+    init_pair(3, COLOR_RED, 232);   // Stderr: Red on black
+    init_pair(4, COLOR_YELLOW, 232);// ERROR: "Orange" (yellow) on black
 
     int rows, box_width;
-    getmaxyx(stdscr, rows, box_width );
+    getmaxyx(stdscr, rows, box_width);
     int input_box_height = 3;
     int box_height = (rows-input_box_height + NUM_WINDOWS - 1) / (NUM_WINDOWS - 1);
     int wintops[] = {
@@ -178,6 +211,9 @@ void init_ncurses_screen(WINDOW *frame[], WINDOW *win[]) {
         win[i] = newwin((i!=input?box_height:input_box_height) - 2, box_width - 2, wintops[i], 1);
         wbkgd(win[i], COLOR_PAIR(1));
     }
+    mvwprintw(frame[listing], 0, 1, "[Video List - UP/DOWN to scroll, HOME to jump to top]");
+    mvwprintw(frame[download], 0, 1, "[yt-dlp output - CTRL+UP/DOWN to scroll, END to jump to bottom]");
+    mvwprintw(frame[play], 0, 1, "[mpv output - SHIFT+UP/DOWN to scroll]");
     mvwprintw(frame[input], 0, 1, "s[Enter] to save, q[Enter] to quit, [Enter] for next, [URL][Enter] to jump: ");
     keypad(win[input], TRUE);
 
@@ -235,8 +271,11 @@ void sem_operation(int semid, int op) {
     sb.sem_op = op;   // Operation: +1 (signal) or -1 (wait)
     sb.sem_flg = 0;   // No special flags
     if (semop(semid, &sb, 1) == -1) {
-        log_message("semop failed: %s", strerror(errno));
-        cleanup(SIGABRT);
+        // Allow interruption by signals
+        if (errno != EINTR) {
+            log_message("semop failed: %s", strerror(errno));
+            cleanup(SIGABRT);
+        }
     }
 }
 
@@ -244,29 +283,69 @@ void input_child(struct shared_data *data, int semid) {
     int input_char;
 
     while (1) {
-        input_char = getch();
-        // Wait while on hold
-        while (data->hold_input_child) {
-            usleep(HOLD_SLEEP_US);
-        }
+        input_char = getch(); // Block until a key is pressed
 
-        if (input_char == KEY_BACKSPACE || input_char == 127) {
-            if (data->input_buffer_index > 0) {
-                data->input_buffer_index--;
-            }
-        } else if (isprint(input_char) && data->input_buffer_index < INPUT_BUFFER_SIZE - 2) {
-            // Append printable characters to the buffer
-            data->input_buffer[data->input_buffer_index++] = input_char;
-        } else if (input_char == '\n' && data->input_buffer_index < INPUT_BUFFER_SIZE - 1) {
-            // Handle newline separately
-            data->input_buffer[data->input_buffer_index++] = '\n';
+        switch(input_char) {
+            case KEY_RESIZE:
+                break;
+            // Listing Pane Controls
+            case KEY_UP:
+                if (data->listing_scroll_pos > 0) {
+                    data->listing_scroll_pos--;
+                    if (data->listing_scroll_pos == 0) data->user_wants_listing_stick_to_top = true;
+                }
+                break;
+            case KEY_DOWN:
+                data->listing_scroll_pos++;
+                data->user_wants_listing_stick_to_top = false;
+                break;
+            case KEY_HOME:
+                data->listing_scroll_pos = 0;
+                data->user_wants_listing_stick_to_top = true;
+                break;
+            // Download Pane Controls
+            case KEY_CTRL_UP_ARROW: case 571:
+                if (data->download_log_scroll_pos > 0) {
+                    data->download_log_scroll_pos--;
+                    data->user_wants_autoscroll = false;
+                }
+                break;
+            case KEY_CTRL_DOWN_ARROW: case 530:
+                if (data->download_log_scroll_pos < data->download_log_count - 1) data->download_log_scroll_pos++;
+                break;
+            case KEY_END: case 535:
+                data->download_log_scroll_pos = (data->download_log_count > 0) ? data->download_log_count - 1 : 0;
+                data->user_wants_autoscroll = true;
+                break;
+            // Play Pane Controls
+            case KEY_SR: // Shift-Up
+                if (data->play_log_scroll_pos > 0) {
+                    data->play_log_scroll_pos--;
+                    data->user_wants_play_autoscroll = false;
+                }
+                break;
+            case KEY_SF: // Shift-Down
+                 if (data->play_log_scroll_pos < data->play_log_count - 1) data->play_log_scroll_pos++;
+                break;
+            // Input Buffer Controls
+            case KEY_BACKSPACE: case 127:
+                if (data->input_buffer_index > 0) data->input_buffer[--data->input_buffer_index] = '\0';
+                break;
+            case '\n':
+                if (data->input_buffer_index < INPUT_BUFFER_SIZE - 1) data->input_buffer[data->input_buffer_index++] = '\n';
+                data->input_buffer[data->input_buffer_index] = '\0';
+                break;
+            default:
+                if (isprint(input_char) && data->input_buffer_index < INPUT_BUFFER_SIZE - 2) {
+                    data->input_buffer[data->input_buffer_index++] = input_char;
+                    data->input_buffer[data->input_buffer_index] = '\0';
+                }
+                break;
         }
-
-        // Null-terminate the input buffer and signal the semaphore
-        data->input_buffer[data->input_buffer_index] = '\0';
         sem_operation(semid, 1);
     }
 }
+
 
 typedef struct {
     char name[MAX_FILENAME_LENGTH];
@@ -345,27 +424,7 @@ bool check_inotify_events(int inotify_fd) {
                 char *ptr = buffer;
                 while (ptr < buffer + len) {
                     event = (struct inotify_event *)ptr;
-                    // Log the event mask with flag descriptions
                     log_message("inotify event mask: 0x%x", event->mask);
-                    if (event->mask & IN_ACCESS) log_message("  IN_ACCESS: File was accessed (e.g., read).");
-                    if (event->mask & IN_MODIFY) log_message("  IN_MODIFY: File was modified (e.g., write).");
-                    if (event->mask & IN_ATTRIB) log_message("  IN_ATTRIB: Metadata changed (e.g., permissions, timestamps).");
-                    if (event->mask & IN_CLOSE_WRITE) log_message("  IN_CLOSE_WRITE: Writable file was closed.");
-                    if (event->mask & IN_CLOSE_NOWRITE) log_message("  IN_CLOSE_NOWRITE: Unwritable file closed.");
-                    if (event->mask & IN_OPEN) log_message("  IN_OPEN: File or directory was opened.");
-                    if (event->mask & IN_MOVED_FROM) log_message("  IN_MOVED_FROM: File was moved from here.");
-                    if (event->mask & IN_MOVED_TO) log_message("  IN_MOVED_TO: File was moved here.");
-                    if (event->mask & IN_CREATE) log_message("  IN_CREATE: File/directory created in watched directory.");
-                    if (event->mask & IN_DELETE) log_message("  IN_DELETE: File/directory deleted in watched directory.");
-                    if (event->mask & IN_DELETE_SELF) log_message("  IN_DELETE_SELF: Watched file/directory was deleted.");
-                    if (event->mask & IN_MOVE_SELF) log_message("  IN_MOVE_SELF: Watched file/directory was moved.");
-                    if (event->mask & IN_UNMOUNT) log_message("  IN_UNMOUNT: Filesystem containing watched object was unmounted.");
-                    if (event->mask & IN_Q_OVERFLOW) log_message("  IN_Q_OVERFLOW: Event queue overflowed.");
-                    if (event->mask & IN_IGNORED) log_message("  IN_IGNORED: Watch was removed (explicitly or automatically).");
-                    if (event->mask & IN_ISDIR) log_message("  IN_ISDIR: Subject of this event is a directory.");
-                    if (event->mask & IN_MASK_ADD) log_message("  IN_MASK_ADD: Watch mask was added to (ORed with) existing mask.");
-                    if (event->mask & IN_ONESHOT) log_message("  IN_ONESHOT: Remove watch after one event.");
-
                     if (event->mask & (IN_MOVED_TO | IN_MOVED_FROM | IN_CREATE | IN_DELETE)) {
                             return true;
                     }
@@ -380,7 +439,6 @@ bool check_inotify_events(int inotify_fd) {
 }
 
 void listing_child(struct shared_data *data, int semid) {
-    const char *video_extensions[] = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".mpg", ".mpeg", NULL};
     inotify_fd = inotify_init1(IN_NONBLOCK); //IN_NONBLOCK means fail EAGAIN if folder locked intead of waiting.
     if (inotify_fd == -1) {
         log_message("inotify_init1 failed: %s", strerror(errno));
@@ -394,7 +452,6 @@ void listing_child(struct shared_data *data, int semid) {
     }
     while (1) {
         list_files(data);
-        log_message("listing: semid is %d", semid);
         sem_operation(semid, 1); // Signal parent that the listing is updated
         check_inotify_events(inotify_fd);
     }
@@ -437,7 +494,6 @@ const char *find_filter(const char *url) {
     }
     char line[INPUT_BUFFER_SIZE];
     while (fgets(line, sizeof(line), fp)) {
-        log_message("Filter read line: '%s'", line);
         line[strcspn(line, "\n")] = 0; // Remove trailing newline
         char *delimiter = strchr(line, '~');
         if (delimiter) {
@@ -445,14 +501,6 @@ const char *find_filter(const char *url) {
             if (strstr(url, line)) { // Check for URL match
                 const char *filter_string = strdup(delimiter + 1); // Duplicate the filter string
                 fclose(fp);
-                log_message("Delimiter + 1: '%s'", delimiter + 1);
-                // Additional logging to debug the filter string
-                if (filter_string) {
-                    log_message("Found filter '%s' for URL '%s'", filter_string, url);
-                } else {
-                    log_message("Failed to duplicate filter string for URL '%s'", url);
-                }
-                log_message("Filter string length: %zu", strlen(filter_string));
                 return filter_string; // Return the duplicated string
             }
         }
@@ -462,327 +510,443 @@ const char *find_filter(const char *url) {
 }
 
 // Function to download a video using yt-dlp
-pid_t download_video(const char *url) {
+// Returns PID and provides read ends of stdout and stderr pipes.
+pid_t download_video(const char *url, int *stdout_read_end, int *stderr_read_end) {
+    int stdout_pipe[2], stderr_pipe[2];
+
+    if (pipe(stdout_pipe) == -1 || pipe(stderr_pipe) == -1) {
+        log_message("pipe failed: %s", strerror(errno));
+        return -1;
+    }
+
     pid_t pid = fork();
-    if (pid == 0) { // Child process
+    if (pid == 0) { // Child process (yt-dlp)
         log_message("Download child forked for URL: %s", url);
+        close(stdout_pipe[0]); close(stderr_pipe[0]);
+        dup2(stdout_pipe[1], STDOUT_FILENO);
+        dup2(stderr_pipe[1], STDERR_FILENO);
+        close(stdout_pipe[1]); close(stderr_pipe[1]);
+
         char yt_dlp_command[2048]; // Adjust size as needed
         const char *base_command =
             "yt-dlp -4 -f \"bestaudio[language=en]+bestvideo[height<2160][width<3840],bestaudio+bestvideo[height<2160][width<3840],614+140,270+140,best\" "
             "--check-formats --merge-output-format mp4 --download-archive downloaded.txt --embed-metadata --embed-chapters " //--sponsorblock-mark all "
             "--compat-options playlist-index --yes-playlist --sub-langs \"en.*,-live_chat\" --embed-subs --restrict-filenames "
-            "--lazy-playlist --playlist-items 1-50 -o \"%(uploader)s:%(title).100B:%(id)s.mp4\" " //--proxy socks5://localhost:8123 "
+            "--lazy-playlist --playlist-items 1-50 -o \"%(uploader)s:%(title).100B:%(id)s.mp4\" " // --proxy socks5://localhost:8123 "
             "--cookies-from-browser firefox --exec \"touch -t %(upload_date)s0000 %(filepath)q\"";
         const char *filter = find_filter(url);
         if (filter && filter[0] != '\0') {
-            log_message("Filter '%s'", filter);
-            snprintf(yt_dlp_command, sizeof(yt_dlp_command), "%s --match-filter %s \"%s\" >/dev/null 2>&1", base_command, filter, url);
+            snprintf(yt_dlp_command, sizeof(yt_dlp_command), "%s --match-filter %s \"%s\"", base_command, filter, url);
         } else {
-            snprintf(yt_dlp_command, sizeof(yt_dlp_command), "%s \"%s\" >/dev/null 2>&1", base_command, url);
+            snprintf(yt_dlp_command, sizeof(yt_dlp_command), "%s \"%s\"", base_command, url);
         }
         free((void *)filter);
-        log_message("Executing yt-dlp command: %s", yt_dlp_command);
         execl("/bin/sh", "sh", "-c", yt_dlp_command, (char *)NULL);
-        perror("exec failed"); // Only reached if execl fails
-        exit(1);
-    } else if (pid > 0) {
-        // Parent process (download_child) - doesn't need to wait
-        log_message("yt-dlp process started in background for URL: %s", url);
+        perror("exec failed"); exit(1);
+    } else if (pid > 0) { // Parent process
+        close(stdout_pipe[1]); close(stderr_pipe[1]);
+        *stdout_read_end = stdout_pipe[0];
+        *stderr_read_end = stderr_pipe[0];
+        log_message("yt-dlp process %d started for URL: %s", pid, url);
         return pid;
     } else {
-        perror("fork failed");
+        close(stdout_pipe[0]); close(stdout_pipe[1]);
+        close(stderr_pipe[0]); close(stderr_pipe[1]);
         log_message("Error forking for download URL: %s", url);
+        return -1;
     }
 }
+
+// Helper to add a formatted log line to the download buffer
+void add_dl_log_line_to_shared_data(pid_t pid, char *buffer, LogLineType type) {
+    char new_text[MAX_DL_LOG_LINE_LENGTH];
+    snprintf(new_text, sizeof(new_text), "[%d] %s", pid, buffer);
+    log_message("yt-dlp: %s", new_text);
+
+    bool is_progress_line = (strncmp(buffer, "[download]", 10) == 0) && (strstr(buffer, "%") != NULL);
+
+    if (is_progress_line) {
+        for (int i = data->download_log_count - 1; i >= 0; i--) {
+            int existing_pid = 0;
+            if (sscanf(data->download_log[i].text, "[%d]", &existing_pid) == 1 &&
+                existing_pid == pid && strstr(data->download_log[i].text, "[download]") != NULL &&
+                strstr(data->download_log[i].text, "%") != NULL) {
+                strcpy(data->download_log[i].text, new_text);
+                data->download_log[i].type = (strncmp(buffer, "ERROR:", 6) == 0) ? LOG_ERROR : type;
+                sem_operation(semid, 1); return;
+            }
+        }
+    }
+
+    LogLine new_line;
+    strncpy(new_line.text, new_text, MAX_DL_LOG_LINE_LENGTH-1);
+    new_line.text[MAX_DL_LOG_LINE_LENGTH-1] = '\0';
+    new_line.type = (strncmp(buffer, "ERROR:", 6) == 0) ? LOG_ERROR : type;
+    
+    if (data->download_log_count < MAX_DL_LOG_LINES) {
+        data->download_log_count++;
+    } else {
+        memmove(&data->download_log[0], &data->download_log[1], (MAX_DL_LOG_LINES - 1) * sizeof(LogLine));
+        if (data->download_log_scroll_pos > 0) data->download_log_scroll_pos--;
+    }
+    data->download_log[data->download_log_count - 1] = new_line;
+    sem_operation(semid, 1);
+}
+
+// Helper to add a formatted log line to the play buffer
+void add_play_log_line_to_shared_data(pid_t pid, char *buffer, LogLineType type) {
+    char new_text[MAX_PLAY_LOG_LINE_LENGTH];
+    snprintf(new_text, sizeof(new_text), "[%d] %s", pid, buffer);
+    log_message("mpv: %s", new_text);
+
+    bool is_status_line = strstr(buffer, "AV:") || strstr(buffer, "(Paused)");
+
+    if (is_status_line) {
+        for (int i = data->play_log_count - 1; i >= 0; i--) {
+            int existing_pid = 0;
+            if (sscanf(data->play_log[i].text, "[%d]", &existing_pid) == 1 &&
+                existing_pid == pid && (strstr(data->play_log[i].text, "AV:") || strstr(data->play_log[i].text, "(Paused)"))) {
+                strcpy(data->play_log[i].text, new_text);
+                data->play_log[i].type = type;
+                sem_operation(semid, 1); return;
+            }
+        }
+    }
+
+    LogLine new_line;
+    strncpy(new_line.text, new_text, MAX_PLAY_LOG_LINE_LENGTH-1);
+    new_line.text[MAX_PLAY_LOG_LINE_LENGTH-1] = '\0';
+    new_line.type = type;
+    
+    if (data->play_log_count < MAX_PLAY_LOG_LINES) {
+        data->play_log_count++;
+    } else {
+        memmove(&data->play_log[0], &data->play_log[1], (MAX_PLAY_LOG_LINES - 1) * sizeof(LogLine));
+        if (data->play_log_scroll_pos > 0) data->play_log_scroll_pos--;
+    }
+    data->play_log[data->play_log_count - 1] = new_line;
+    sem_operation(semid, 1);
+}
+
+// Processes raw pipe output for yt-dlp
+void process_dl_pipe_output(int fd, char *line_buffer, int *len, pid_t pid, LogLineType type) {
+    char read_buffer[PIPE_BUFFER_SIZE];
+    ssize_t bytes_read = read(fd, read_buffer, sizeof(read_buffer) - 1);
+    if (bytes_read <= 0) return;
+
+    if (*len + bytes_read >= PIPE_BUFFER_SIZE) { *len=0; return; }
+    memcpy(line_buffer + *len, read_buffer, bytes_read);
+    *len += bytes_read;
+    line_buffer[*len] = '\0';
+
+    char *newline_ptr;
+    while ((newline_ptr = strchr(line_buffer, '\n')) != NULL) {
+        *newline_ptr = '\0';
+        char *start_of_line = line_buffer;
+        char *last_cr = strrchr(start_of_line, '\r');
+        if (last_cr) start_of_line = last_cr + 1;
+        if (strlen(start_of_line) > 0) add_dl_log_line_to_shared_data(pid, start_of_line, type);
+        
+        int remaining_len = *len - (int)(newline_ptr - line_buffer + 1);
+        memmove(line_buffer, newline_ptr + 1, remaining_len);
+        *len = remaining_len;
+        line_buffer[*len] = '\0';
+    }
+}
+
+// Processes raw pipe output for mpv
+void process_play_pipe_output(int fd, char *line_buffer, int *len, pid_t pid, LogLineType type) {
+    char read_buffer[PIPE_BUFFER_SIZE];
+    ssize_t bytes_read = read(fd, read_buffer, sizeof(read_buffer) - 1);
+    if (bytes_read <= 0) return;
+
+    if (*len + bytes_read >= PIPE_BUFFER_SIZE) { *len=0; return; }
+    memcpy(line_buffer + *len, read_buffer, bytes_read);
+    *len += bytes_read;
+    line_buffer[*len] = '\0';
+
+    char *newline_ptr;
+    while ((newline_ptr = strchr(line_buffer, '\n')) != NULL) {
+        *newline_ptr = '\0';
+        char *start_of_line = line_buffer;
+        char *last_cr = strrchr(start_of_line, '\r');
+        if (last_cr) start_of_line = last_cr + 1;
+        if (strlen(start_of_line) > 0) add_play_log_line_to_shared_data(pid, start_of_line, type);
+        
+        int remaining_len = *len - (int)(newline_ptr - line_buffer + 1);
+        memmove(line_buffer, newline_ptr + 1, remaining_len);
+        *len = remaining_len;
+        line_buffer[*len] = '\0';
+    }
+}
+
+// Logic to perform a download and log its output
+void perform_download_and_log(struct shared_data *data, int semid, const char *url) {
+    int stdout_fd, stderr_fd;
+    pid_t pid = download_video(url, &stdout_fd, &stderr_fd);
+    if (pid <= 0) return;
+
+    static char stdout_line_buffer[PIPE_BUFFER_SIZE] = {0}, stderr_line_buffer[PIPE_BUFFER_SIZE] = {0};
+    static int stdout_len = 0, stderr_len = 0;
+    struct pollfd fds[2] = {{.fd = stdout_fd, .events = POLLIN}, {.fd = stderr_fd, .events = POLLIN}};
+    
+    int live_fds = 2;
+    while (live_fds > 0) {
+        if (poll(fds, 2, -1) > 0) {
+            if (fds[0].revents & POLLIN) process_dl_pipe_output(stdout_fd, stdout_line_buffer, &stdout_len, pid, LOG_NORMAL);
+            if (fds[1].revents & POLLIN) process_dl_pipe_output(stderr_fd, stderr_line_buffer, &stderr_len, pid, LOG_STDERR);
+            if ((fds[0].revents & (POLLHUP|POLLERR))) { live_fds--; fds[0].fd = -1; }
+            if ((fds[1].revents & (POLLHUP|POLLERR))) { live_fds--; fds[1].fd = -1; }
+        } else break;
+    }
+    close(stdout_fd); close(stderr_fd);
+    waitpid(pid, NULL, 0);
+}
+
+// Signal handler for SIGUSR1 to interrupt sleep
+void sigusr1_handler(int sig) { /* Do nothing */ }
 
 // Child process responsible for reading channels and initiating downloads
 void download_child(struct shared_data *data, int semid) {
-    int status;
+    signal(SIGUSR1, sigusr1_handler);
     FILE *fp = fopen(CHANNELS_FILE, "r");
-    if (fp == NULL) {
-        log_message("Error opening channels file: %s", CHANNELS_FILE);
-        exit(1);
-    }
+    if (fp == NULL) { log_message("Error opening channels file: %s", CHANNELS_FILE); exit(1); }
+    
     long last_position = 0; 
-    FILE *pos_fp = fopen(TEMP_POSITION_FILE, "r"); // Read the last position from the temporary file
-    if (pos_fp != NULL) {
-        if (fscanf(pos_fp, "%ld", &last_position) != 1) {
-            log_message("Error reading position from %s", TEMP_POSITION_FILE);
-        }
-        fclose(pos_fp);
-    }
-    char line[INPUT_BUFFER_SIZE];
-    log_message("Starting download from position: %ld", last_position);
+    FILE *pos_fp = fopen(TEMP_POSITION_FILE, "r");
+    if (pos_fp != NULL) { if (fscanf(pos_fp, "%ld", &last_position) != 1) { /* handle error */ } fclose(pos_fp); }
     fseek(fp, last_position, SEEK_SET);
     
+    char line[INPUT_BUFFER_SIZE];
     while (1) {
-        // Read lines from the channels file
-        while (fgets(line, sizeof(line), fp) != NULL) {
+        if (data->manual_download_url[0] != '\0') {
+            strcpy(line, data->manual_download_url);
+            data->manual_download_url[0] = '\0';
+            log_message("download_child: Received manual download for %s", line);
+            perform_download_and_log(data, semid, line);
+        } else if (fgets(line, sizeof(line), fp) != NULL) {
             line[strcspn(line, "\n")] = 0;
-            if (line[0] == '\0' || line[0] == '#') continue; // Ignore empty lines and comments
-            pid_t pid = download_video(line);
+            if (line[0] == '\0' || line[0] == '#') continue;
+            perform_download_and_log(data, semid, line);
             long current_position = ftell(fp);
             FILE *pos_fp_write = fopen(TEMP_POSITION_FILE, "w");
-            if (pos_fp_write != NULL) {
-                fprintf(pos_fp_write, "%ld", current_position);
-                fclose(pos_fp_write);
-            } else {
-                log_message("Error writing position to %s", TEMP_POSITION_FILE);
-            }
+            if (pos_fp_write != NULL) { fprintf(pos_fp_write, "%ld", current_position); fclose(pos_fp_write); }
             download_sleep(data);
-            waitpid(pid, &status, 0); // Ensure prior download actually finished.
+        } else {
+            rewind(fp);
+            download_sleep(data);
         }
-        
-        // If we reach the end of the file, rewind and continue
-        rewind(fp);
     }
-    
     fclose(fp);
 }
 
-// Function to play a video using mpv
-pid_t play_video(const char *filename) {
-    pid_t pid = fork();
-    if (pid == 0) { // Child process
-        log_message("Play child forked for file: %s", filename);
+// Forks a monitor process to launch and capture output from mpv
+void play_video(const char *filename) {
+    pid_t monitor_pid = fork();
+    if (monitor_pid == 0) { // Child (monitor) process
+        int stdout_pipe[2], stderr_pipe[2];
+        if (pipe(stdout_pipe) == -1 || pipe(stderr_pipe) == -1) exit(1);
         
-        // Redirect stdout and stderr to /dev/null
-        int dev_null = open("/dev/null", O_WRONLY);
-        if (dev_null == -1) {
-            perror("Failed to open /dev/null");
-            exit(1);
-        }
-        dup2(dev_null, STDOUT_FILENO);
-        dup2(dev_null, STDERR_FILENO);
-        close(dev_null);
+        pid_t mpv_pid = fork();
+        if (mpv_pid == 0) { // Grandchild (mpv) process
+            log_message("Play child %d forked for file: %s", getpid(), filename);
+            close(stdout_pipe[0]); close(stderr_pipe[0]);
+            dup2(stdout_pipe[1], STDOUT_FILENO); dup2(stderr_pipe[1], STDERR_FILENO);
+            close(stdout_pipe[1]); close(stderr_pipe[1]);
 
-        // Prepare the mpv command
-        char mpv_command[2048]; // Adjust size as needed
-        snprintf(mpv_command, sizeof(mpv_command), "mpv %s \"%s\"", MPV_OPTIONS, filename);
-        
-        log_message("Executing mpv command: %s", mpv_command);
-        execl("/bin/sh", "sh", "-c", mpv_command, (char *)NULL);
-        perror("exec failed"); // Only reached if execl fails
-        exit(1);
-    } else if (pid > 0) {
-        // Parent process (play_child) - doesn't need to wait
-        log_message("mpv process started in background for file: %s", filename);
-        return pid;
+            char mpv_command[2048];
+            snprintf(mpv_command, sizeof(mpv_command), "mpv %s --term-osd-bar \"%s\"", MPV_OPTIONS, filename);
+            execl("/bin/sh", "sh", "-c", mpv_command, (char *)NULL);
+            exit(1);
+        } else if (mpv_pid > 0) { // Monitor process continues
+            close(stdout_pipe[1]); close(stderr_pipe[1]);
+            static char stdout_line_buffer[PIPE_BUFFER_SIZE] = {0}, stderr_line_buffer[PIPE_BUFFER_SIZE] = {0};
+            static int stdout_len = 0, stderr_len = 0;
+            struct pollfd fds[2] = {{.fd = stdout_pipe[0], .events = POLLIN}, {.fd = stderr_pipe[0], .events = POLLIN}};
+
+            int live_fds = 2;
+            while (live_fds > 0) {
+                if (poll(fds, 2, -1) > 0) {
+                    if (fds[0].revents & POLLIN) process_play_pipe_output(stdout_pipe[0], stdout_line_buffer, &stdout_len, mpv_pid, LOG_NORMAL);
+                    if (fds[1].revents & POLLIN) process_play_pipe_output(stderr_pipe[0], stderr_line_buffer, &stderr_len, mpv_pid, LOG_STDERR);
+                    if ((fds[0].revents & (POLLHUP|POLLERR))) { live_fds--; fds[0].fd = -1; }
+                    if ((fds[1].revents & (POLLHUP|POLLERR))) { live_fds--; fds[1].fd = -1; }
+                } else break;
+            }
+            close(stdout_pipe[0]); close(stderr_pipe[0]);
+            waitpid(mpv_pid, NULL, 0);
+            exit(0); // Monitor exits when mpv is done
+        }
+    } else if (monitor_pid > 0) {
+        log_message("mpv monitor process %d started", monitor_pid);
     } else {
-        perror("fork failed");
-        log_message("Error forking for play file: %s", filename);
+        log_message("Error forking for play monitor");
     }
 }
-
 
 // Helper function to fork and execute a child process
 int fork_child(child_func_ptr func, int index) {
     pid_t pid = fork();
-    if (pid == 0) {
-        // Child process
-        func(data, semid);
-        exit(0);
-    } else if (pid > 0) {
-        // Parent process
-        child_pids[index] = pid;
-        return 0; // Success
-    } else {
-        // Fork failed
-        log_message("fork failed for child %d: %s", index, strerror(errno));
-        return -1; // Failure
-    }
+    if (pid == 0) { func(data, semid); exit(0); } 
+    else if (pid > 0) { child_pids[index] = pid; return 0; } 
+    else { log_message("fork failed for child %d: %s", index, strerror(errno)); return -1; }
 }
-
-// Helper function to check if the input is a valid YouTube video identifier
-bool is_valid_youtube_id(const char *str) {
-    for (const char *p = str; *p != '\0'; p++) {
-        if (!isalnum((unsigned char)*p) && *p != '-' && *p != '_') {
-            return false;
-        }
-    }
-    return true;
-}
-
 
 void init() {
-    signal(SIGINT, cleanup);
-    signal(SIGTERM, cleanup);
-    signal(SIGHUP, cleanup);
-
+    signal(SIGINT, cleanup); signal(SIGTERM, cleanup); signal(SIGHUP, cleanup);
     init_ncurses_screen(frame, win);
-    // Create a shared memory segment
     shmid = shmget(IPC_PRIVATE, sizeof(struct shared_data), IPC_CREAT | 0666);
-    if (shmid < 0) {
-        log_message("shmget failed: %s", strerror(errno));
-        cleanup(SIGABRT);
-    }
-
-    // Attach the shared memory segment
+    if (shmid < 0) { cleanup(SIGABRT); }
     data = (struct shared_data *)shmat(shmid, NULL, 0);
-    if (data == (struct shared_data *)(-1)) {
-        log_message("shmat failed: %s", strerror(errno));
-        cleanup(SIGABRT);
-    }
+    if (data == (struct shared_data *)(-1)) { cleanup(SIGABRT); }
 
-    // Initialize shared variables
-    memset(data->input_buffer, 0, INPUT_BUFFER_SIZE);
-    data->hold_input_child = false;
-    data->hold_listing_child = false;
-    data->input_buffer_index = 0;
-    memset(data->video_list, 0, sizeof(data->video_list));
+    memset(data, 0, sizeof(struct shared_data));
+    data->user_wants_autoscroll = true;
+    data->user_wants_listing_stick_to_top = true;
+    data->user_wants_play_autoscroll = true;
 
-    // Create a semaphore
     semid = semget(SEM_KEY, 1, IPC_CREAT | 0666);
-    if (semid == -1) {
-        log_message("semget failed: %s", strerror(errno));
-        cleanup(SIGABRT);
-    }
+    if (semid == -1) { cleanup(SIGABRT); }
+    if (semctl(semid, 0, SETVAL, 0) == -1) { cleanup(SIGABRT); }
 
-    // Initialize the semaphore to 0
-    if (semctl(semid, 0, SETVAL, 0) == -1) {
-        log_message("semctl SETVAL failed: %s", strerror(errno));
-        cleanup(SIGABRT);
-    }
-
-    // Array of child functions
     child_func_ptr child_functions[] = {input_child, listing_child, download_child};
-
-    // Fork each child process using the helper function
     for (int i = 0; i < 3; i++) {
-        if (fork_child(child_functions[i], i) != 0) {
-            cleanup(SIGABRT); // Exit if any fork fails
-            return;
+        if (fork_child(child_functions[i], i) != 0) cleanup(SIGABRT);
+    }
+}
+
+// Draw all windows based on current shared data
+void draw_all_windows() {
+    //-- Update and draw LISTING window --//
+    werase(win[listing]);
+    int list_height, list_width; getmaxyx(win[listing], list_height, list_width);
+    int video_count = 0;
+    while(data->video_list[video_count][0] != '\0' && video_count < MAX_LISTING_ENTRIES) video_count++;
+    if (data->user_wants_listing_stick_to_top) data->listing_scroll_pos = 0;
+    int max_list_scroll = video_count - list_height;
+    if (max_list_scroll < 0) max_list_scroll = 0;
+    if (data->listing_scroll_pos > max_list_scroll) data->listing_scroll_pos = max_list_scroll;
+    if (data->listing_scroll_pos < 0) data->listing_scroll_pos = 0;
+    
+    regex_t regex_match;
+    if (regcomp(&regex_match, "\\.temp\\.|\\.f[0-9]{1,3}\\.", REG_EXTENDED) == 0) {
+        for (int i = 0; i < list_height; i++) {
+            int list_index = data->listing_scroll_pos + i;
+            if (list_index < video_count) {
+                wattron(win[listing], (regexec(&regex_match, data->video_list[list_index], 0, NULL, 0) == 0) ? COLOR_PAIR(2) : 0);
+                mvwprintw(win[listing], i, 0, "%d %s", list_index + 1, data->video_list[list_index]);
+                wattroff(win[listing], COLOR_PAIR(2));
+            }
+        }
+        regfree(&regex_match);
+    }
+    wnoutrefresh(frame[listing]); wnoutrefresh(win[listing]);
+
+    //-- Update and draw DOWNLOAD window --//
+    werase(win[download]);
+    int dl_height, dl_width; getmaxyx(win[download], dl_height, dl_width);
+    if (data->download_log_scroll_pos + dl_height >= data->download_log_count) data->user_wants_autoscroll = true;
+    if (data->user_wants_autoscroll) data->download_log_scroll_pos = (data->download_log_count > dl_height) ? data->download_log_count - dl_height : 0;
+    int max_dl_scroll = (data->download_log_count > dl_height) ? data->download_log_count - dl_height : 0;
+    if (data->download_log_scroll_pos > max_dl_scroll) data->download_log_scroll_pos = max_dl_scroll;
+    if (data->download_log_scroll_pos < 0) data->download_log_scroll_pos = 0;
+    
+    for (int i = 0; i < dl_height; ++i) {
+        int log_index = data->download_log_scroll_pos + i;
+        if (log_index < data->download_log_count) {
+            LogLine *line = &data->download_log[log_index];
+            int color = (line->type == LOG_ERROR) ? 4 : (line->type == LOG_STDERR ? 3 : 0);
+            if (color) wattron(win[download], COLOR_PAIR(color));
+            mvwprintw(win[download], i, 0, "%.*s", dl_width, line->text);
+            if (color) wattroff(win[download], COLOR_PAIR(color));
         }
     }
+    wnoutrefresh(frame[download]); wnoutrefresh(win[download]);
+
+    //-- Update and draw PLAY window --//
+    werase(win[play]);
+    int pl_height, pl_width; getmaxyx(win[play], pl_height, pl_width);
+    if (data->play_log_scroll_pos + pl_height >= data->play_log_count) data->user_wants_play_autoscroll = true;
+    if (data->user_wants_play_autoscroll) data->play_log_scroll_pos = (data->play_log_count > pl_height) ? data->play_log_count - pl_height : 0;
+    int max_pl_scroll = (data->play_log_count > pl_height) ? data->play_log_count - pl_height : 0;
+    if (data->play_log_scroll_pos > max_pl_scroll) data->play_log_scroll_pos = max_pl_scroll;
+    if (data->play_log_scroll_pos < 0) data->play_log_scroll_pos = 0;
+    
+    for (int i = 0; i < pl_height; ++i) {
+        int log_index = data->play_log_scroll_pos + i;
+        if (log_index < data->play_log_count) {
+            LogLine *line = &data->play_log[log_index];
+            mvwprintw(win[play], i, 0, "%.*s", pl_width, line->text);
+        }
+    }
+    wnoutrefresh(frame[play]); wnoutrefresh(win[play]);
+    
+    //-- Update and draw INPUT window --//
+    werase(win[input]);
+    mvwprintw(win[input], 0, 0, "%s", data->input_buffer);
+    wmove(win[input], 0, data->input_buffer_index);
+    wnoutrefresh(win[input]);
 }
 
 int main() {
     init();
-    // Parent process: read and display the input string and video listing
+
     while (1) {
-        sem_operation(semid, -1);    // Wait for the semaphore to be signaled
-        update_status(NULL);
-        
-        // Clear the listing window and prepare regex
-        werase(win[listing]);
-        regex_t regex_match;
-        int re_match_result = regcomp(&regex_match, "\\.temp\\.|\\.f[0-9]{1,3}\\.", REG_EXTENDED);
-        if (re_match_result != 0) {
-            log_message("Failed to compile regex");
-            cleanup(SIGABRT);
-        }
+        sem_operation(semid, -1);
 
-        // Count videos and display them
-        int video_count = 0;
-        for (int i = 0; data->video_list[i][0] != '\0'; i++) {
-            if (regexec(&regex_match, data->video_list[i], 0, NULL, 0) == 0) {
-                wattron(win[listing], COLOR_PAIR(2));
-                log_message("parent: listing red %s at %d", data->video_list[i], i);
-                mvwprintw(win[listing], video_count, 0, "%d %s", i + 1, data->video_list[i]);
-                wattroff(win[listing], COLOR_PAIR(2));
-            } else {
-                log_message("parent: listing white %s at %d", data->video_list[i], i);
-                mvwprintw(win[listing], video_count, 0, "%d %s", i + 1, data->video_list[i]);
-            }
-            video_count++; // Increment the count for each video displayed
-        }
-        wrefresh(win[listing]);
-        regfree(&regex_match);
-
-        // Set hold while processing input
-        data->hold_input_child = true;
-
-        log_message("Parent: current_input %s", data->input_buffer);
-        werase(win[input]);
-        mvwprintw(win[input], 0, 0, data->input_buffer);
-        wrefresh(win[input]);
-
-        // Check for newline and process input
         char *newline_pos = strchr(data->input_buffer, '\n');
         if (newline_pos != NULL) {
-            // Replace the newline with null terminator
             *newline_pos = '\0';
             log_message("Processing: %s", data->input_buffer);
-            if (strcmp(data->input_buffer, "q") == 0) {
-                log_message("Parent received quit command.");
-                cleanup(0);
-            } if (strcmp(data->input_buffer, "d") == 0) {
-                update_status("Deleting %s", data->video_list[0]);
-                log_message("Delete: %s", data->video_list[0]);
-                if (remove(data->video_list[0]) == 0) { // Delete video
-                    log_message("Deleted video: %s", data->video_list[0]);
-                    update_status("Deleted video: %s", data->video_list[0]);
-                } else {
-                    log_message("Failed to delete video: %s", data->video_list[0]);
-                    update_status("Error: Unable to delete video.");
-                }
-            } else if (data->input_buffer[0] == '\0') {
-                if (video_count > 0) { 
-                    update_status("Playing %s", data->video_list[0]);
-                    log_message("Play: %s", data->video_list[0]);
-                    pid_t pid = play_video(data->video_list[0]);
-                } else {
-                    update_status("No video found to play.");
-                }
-            } else if ((data->input_buffer[0] == 's' || data->input_buffer[0] == 'p' || data->input_buffer[0] == 'd') && isdigit(data->input_buffer[1])) {
-                // Check for a valid command with a number following
-                char *endptr;
-                long index = strtol(&data->input_buffer[1], &endptr, 10) - 1; // Convert to zero-based index
 
-                // Check if the entire number was consumed and if it's a valid index
+            int video_count = 0;
+            while(data->video_list[video_count][0] != '\0' && video_count < MAX_LISTING_ENTRIES) video_count++;
+
+            if (strcmp(data->input_buffer, "q") == 0) { cleanup(0); }
+            else if (strcmp(data->input_buffer, "d") == 0 && video_count > 0) {
+                update_status("Deleting %s", data->video_list[data->listing_scroll_pos]);
+                char full_path[MAX_PATH_LENGTH];
+                snprintf(full_path, sizeof(full_path), "%s/%s", VIDEO_FOLDER, data->video_list[data->listing_scroll_pos]);
+                if (remove(full_path) != 0) update_status("Error deleting: %s", strerror(errno));
+            } else if (data->input_buffer[0] == '\0' && video_count > 0) {
+                update_status("Playing %s", data->video_list[data->listing_scroll_pos]);
+                char full_path[MAX_PATH_LENGTH];
+                snprintf(full_path, sizeof(full_path), "%s/%s", VIDEO_FOLDER, data->video_list[data->listing_scroll_pos]);
+                play_video(full_path);
+            } else if ((data->input_buffer[0] == 's' || data->input_buffer[0] == 'p' || data->input_buffer[0] == 'd') && isdigit(data->input_buffer[1])) {
+                char *endptr;
+                long index = strtol(&data->input_buffer[1], &endptr, 10) - 1;
+
                 if (*endptr == '\0' && index >= 0 && index < video_count) {
-                    if (data->input_buffer[0] == 's') {
+                    char action = data->input_buffer[0];
+                    char full_path[MAX_PATH_LENGTH];
+                    snprintf(full_path, sizeof(full_path), "%s/%s", VIDEO_FOLDER, data->video_list[index]);
+                    if (action == 's') {
                         update_status("Saving %s", data->video_list[index]);
-                        log_message("Save: %s", data->video_list[index]);
                         char save_path[MAX_PATH_LENGTH];
                         snprintf(save_path, sizeof(save_path), "%s/save/%s", VIDEO_FOLDER, data->video_list[index]);
-                        if (rename(data->video_list[index], save_path) == 0) {
-                            log_message("Video moved to: %s", save_path);
-                            update_status("Video moved to: %s", save_path);
-                        } else {
-                            log_message("Failed to move video: %s", data->video_list[index]);
-                            update_status("Error: Unable to move video.");
-                        }
-                    } else if (data->input_buffer[0] == 'p') {
+                        if (rename(full_path, save_path) != 0) update_status("Error moving: %s", strerror(errno));
+                    } else if (action == 'p') {
                         update_status("Playing %s", data->video_list[index]);
-                        log_message("Play: %s", data->video_list[index]);
-                        pid_t pid = play_video(data->video_list[index]);
-                    } else if (data->input_buffer[0] == 'd') {
+                        play_video(full_path);
+                    } else if (action == 'd') {
                         update_status("Deleting %s", data->video_list[index]);
-                        log_message("Delete: %s", data->video_list[index]);
-                        if (remove(data->video_list[index]) == 0) { // Delete video
-                            log_message("Deleted video: %s", data->video_list[index]);
-                            update_status("Deleted video: %s", data->video_list[index]);
-                        } else {
-                            log_message("Failed to delete video: %s", data->video_list[index]);
-                            update_status("Error: Unable to delete video.");
-                        }
+                        if (remove(full_path) != 0) update_status("Error deleting: %s", strerror(errno));
                     }
                 }
-            } else {
-                // Treat as a download command if it doesn't match the above criteria
-                char *input_copy = strdup(data->input_buffer);
-                if (input_copy != NULL) {
-                    pid_t pid = download_video(input_copy);
-                    update_status("Downloading: %s", input_copy);
-                    free(input_copy);
-                }
+            } else if (strlen(data->input_buffer) > 0) {
+                strcpy(data->manual_download_url, data->input_buffer);
+                if (child_pids[2] > 0) kill(child_pids[2], SIGUSR1);
+                update_status("Requesting download: %s", data->input_buffer);
             }
-
-            // Clear the input buffer index
             data->input_buffer_index = 0;
-            data->input_buffer[0] = '\0'; // Clear the buffer
+            data->input_buffer[0] = '\0';
         }
 
-        // Release hold
-        data->hold_input_child = false;
-
-        // **Ensure cursor is in the input window AFTER all other updates:**
-        wmove(win[input], 0, strlen(data->input_buffer));
-        wrefresh(win[input]);
+        draw_all_windows();
+        doupdate();
     }
-
-    cleanup(0); // Clean up on normal exit (though the while(1) will prevent this)
+    cleanup(0);
     return 0;
 }
 
